@@ -11,6 +11,10 @@ from resources.twoafc_tools import candidate_grid
 
 # 1. Model Definitions
 
+# Pilot responses reached the old cap of 40. Freeze this shared prior for the repeat.
+ALPHA_MAX = 120
+ALPHA_STEP = 0.5
+
 MODELS = [
     "ratio_only",
     "linear_modulation"
@@ -59,7 +63,7 @@ def initialize_priors():
     }
 
     # Parameter spaces
-    alpha = np.linspace(0, 40, 81)
+    alpha = np.arange(0, ALPHA_MAX + ALPHA_STEP, ALPHA_STEP)
     beta = np.linspace(0, 1, 41)
 
     # All parameter combinations for linear modulation
@@ -113,25 +117,11 @@ def calculate_log_likelihood(model, data, parameter_grid):
     parameters = parameter_grid.T[:, :, None]
 
     # Calculate predicted probabilities
-    probabilities = predict_probability(
-        model,
-        ratio,
-        scatteredness,
-        parameters
-    )
-
-    # Prevent numerical problems with log(0)
-    probabilities = np.clip(
-        probabilities, 1e-12, 1 - 1e-12
-    )
-
-    # Bernoulli log-likelihood for each observation
-    log_likelihoods = (
-        choices * np.log(probabilities)
-        + (1 - choices) * np.log1p(-probabilities)
-    )
-
-    # Sum across all observed trials
+    # Reflect orange choices to avoid subtracting saturated probabilities from 1.
+    signed_ratio = np.where(choices == 1, ratio, 1 - ratio)
+    log_likelihoods = np.log(predict_probability(
+        model, signed_ratio, scatteredness, parameters
+    ))
     return np.sum(log_likelihoods, axis=1)
 
 
@@ -485,14 +475,12 @@ def select_batch(
         p_model, p_params = _fantasy_posteriors(log_weights)
 
         # Average mutual information across fantasies
+        # Evaluate all fantasy histories together for the larger grid.
+        forecasts = np.stack([p_params[m] @ predictions[m] for m in MODELS])
         utilities = np.zeros(len(designs))
         for s in range(n_fantasies):
-            predictive = np.stack([
-                p_params[m][s] @ predictions[m] for m in MODELS
-            ])
             utilities += mutual_information(
-                dict(zip(MODELS, p_model[:, s])),
-                predictive
+                dict(zip(MODELS, p_model[:, s])), forecasts[:, s]
             )
         utilities /= n_fantasies
 
@@ -627,15 +615,15 @@ def test_priors():
     assert np.isclose(sum(model_priors.values()), 1.0)
 
     # Check grid dimensions
-    assert grids["ratio_only"].shape == (81, 1)
-    assert grids["linear_modulation"].shape == (3321, 2)
+    assert grids["ratio_only"].shape == (241, 1)
+    assert grids["linear_modulation"].shape == (9881, 2)
 
     # Check parameter ranges
     assert np.all(grids["ratio_only"][:, 0] >= 0)
-    assert np.all(grids["ratio_only"][:, 0] <= 40)
+    assert np.all(grids["ratio_only"][:, 0] <= ALPHA_MAX)
 
     assert np.all(grids["linear_modulation"][:, 0] >= 0)
-    assert np.all(grids["linear_modulation"][:, 0] <= 40)
+    assert np.all(grids["linear_modulation"][:, 0] <= ALPHA_MAX)
 
     assert np.all(grids["linear_modulation"][:, 1] >= 0)
     assert np.all(grids["linear_modulation"][:, 1] <= 1)
@@ -701,6 +689,9 @@ def test_log_likelihood():
         )
 
         assert np.allclose(empty_ll, 0)
+
+    rare = pd.DataFrame(dict(ratio=[0.9], scatteredness=[0.0], choice_blue=[0]))
+    assert np.isclose(calculate_log_likelihood("ratio_only", rare, np.array([[120]]))[0], -48)
 
     # Test that better predictions have higher likelihood
     ratio_ll = calculate_log_likelihood(
